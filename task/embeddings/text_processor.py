@@ -29,31 +29,108 @@ class TextProcessor:
             password=self.db_config['password']
         )
 
-    #TODO:
-    # provide method `process_text_file` that will:
-    #   - apply file name, chunk size, overlap, dimensions and bool of the table should be truncated
-    #   - truncate table with vectors if needed
-    #   - load content from file and generate chunks (in `utils.text` present `chunk_text` that will help do that)
-    #   - generate embeddings from chunks
-    #   - save (insert) embeddings and chunks to DB
-    #       hint 1: embeddings should be saved as string list
-    #       hint 2: embeddings string list should be casted to vector ({embeddings}::vector)
+
+    def process_text_file(self, file_name: str, chunk_size: int, overlap: int,
+                          dimensions: int, truncate_table: bool = True):
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        if overlap < 0 or overlap >= chunk_size:
+            raise ValueError("overlap must be >= 0 and < chunk_size")
+        if dimensions <= 0:
+            raise ValueError("dimensions must be positive")
+
+        conn = self._get_connection()
+        cursor = conn.cursor()
+
+        try:
+            # Truncate table if needed
+            if truncate_table:
+                cursor.execute("TRUNCATE TABLE vectors;")
+                conn.commit()
+                print("Table vectors was truncated")
+
+            # Read file content
+            with open(file_name, 'r', encoding='utf-8') as file:
+                text_content = file.read()
+            print(f"Read {len(text_content)} characters from file")
+
+            # Split text into chunks
+            chunks = chunk_text(text_content, chunk_size, overlap)
+            print(f"Created {len(chunks)} chunks")
+
+            # Generate embeddings for each chunk
+            embeddings = self.embeddings_client.get_embeddings(chunks, dimensions)
+            print(f"Total embeddings: {len(embeddings)}")
+
+            for i in range(len(chunks)):
+                vector_string = f"[{','.join(map(str, embeddings[i]))}]"
+                cursor.execute(
+                    "INSERT INTO vectors (document_name, text, embedding) VALUES (%s, %s, %s::vector)",
+                    (file_name, chunks[i], vector_string))
+            conn.commit()
+            print(f"Successfully processed and saved {len(chunks)} chunks")
+            print(f"Stored chunk from document: {file_name}")
+
+        except Exception as e:
+            conn.rollback()
+            print(f"✗ Error processing file: {e}")
+            raise
+        finally:
+            cursor.close()
+            conn.close()
 
 
-    #TODO:
-    # provide method `search` that will:
-    #   - apply search mode, user request, top k for search, min score threshold and dimensions
-    #   - generate embeddings from user request
-    #   - search in DB relevant context
-    #     hint 1: to search it in DB you need to create just regular select query
-    #     hint 2: Euclidean distance `<->`, Cosine distance `<=>`
-    #     hint 3: You need to extract `text` from `vectors` table
-    #     hint 4: You need to filter distance in WHERE clause
-    #     hint 5: To get top k use `limit`
+    def search(
+            self,
+            search_mode: SearchMode,
+            user_request: str,
+            top_k: int,
+            score_threshold: float,
+            dimensions: int
+    ) -> list[str]:
 
+        # Generate embedding for user request
+        embedding = self.embeddings_client.get_embeddings(
+            user_request,
+            dimensions
+        )[0]
+        print(f"Generated embedding for query: '{user_request}'")
 
-# SELECT text, embedding <->  '[0.23, -0.45, 0.67, ..., 0.12]'::vector AS distance
-# FROM microwave_data
-# WHERE embedding <->  '[0.23, -0.45, 0.67, ..., 0.12]'::vector <= {score}
-# ORDER BY distance
-# LIMIT {top_k};
+        vector_string = f"[{','.join(map(str, embedding))}]"
+        print(f"Vector string created with {len(embedding)} dimensions")
+
+        if search_mode == SearchMode.COSINE_DISTANCE:
+            max_distance = 1.0 - score_threshold
+        else:
+            max_distance = float('inf') if score_threshold == 0 else (1.0 / score_threshold) - 1.0
+
+        retrieved_chunks = []
+        with self._get_connection() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+
+                query = self._get_search_query(search_mode)
+
+                cursor.execute(query, (vector_string, vector_string, max_distance, top_k))
+
+                results = cursor.fetchall()
+                print(f"Found {len(results)} results")
+
+                for row in results:
+                    if search_mode == SearchMode.COSINE_DISTANCE:
+                        similarity = 1.0 - row['distance']
+                    else:
+                        similarity = 1.0 / (1.0 + row['distance'])
+
+                    print(f"---Similarity score: {similarity:.2f}---")
+                    print(f"Data: {row['text']}\n")
+                    retrieved_chunks.append(row['text'])
+
+        return retrieved_chunks
+
+    def _get_search_query(self, search_mode: SearchMode) -> str:
+        return """SELECT text, embedding {mode} %s::vector AS distance
+                  FROM vectors
+                  WHERE embedding {mode} %s::vector <= %s
+                  ORDER BY distance
+                  LIMIT %s
+                """.format(mode='<->' if search_mode == SearchMode.EUCLIDIAN_DISTANCE else '<=>')
